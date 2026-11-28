@@ -3,53 +3,68 @@
 ## The idea
 Normal map apps pick the fastest walking route and ignore whether you can actually use it. Accessible Route is for wheelchair users, people with a walker or cane, and people with low vision. It takes the routes Google suggests, checks them for steep slopes and for obstacles seen in Street View photos, and picks the route that is fastest **after** accessibility problems are counted as extra time.
 
-## This stage: the backend (`worker/`)
+## Backend (`worker/`)
 A Cloudflare Worker that holds every secret key, so nothing sensitive ships inside the mobile app.
 
 | Endpoint | What it does |
 |---|---|
-| `POST /route` | Gets walking routes (with alternatives) from the Google **Routes API**, then asks the Google **Elevation API** for heights along each route and computes the angle of every ~25 m stretch. |
-| `POST /review` | Fetches a Google **Street View** photo at a point and heading, and asks a **Groq** vision model to rate the path ahead from 1 to 10 (10 = completely safe) for the chosen need. |
+| `POST /route` | Walking routes with alternatives (Google **Routes API**) plus a slope analysis of each route (Google **Elevation API**). |
+| `POST /review` | One Street View photo (Google **Street View Static API**) rated 1 to 10 by a **Groq** vision model for the chosen need. |
 
-### Rules built into the backend
-- **Slope score:** -5° to +5° (up or down) = 10. Between 5° and 10° the score falls from 9 to 1. At 10° or more the route is flagged `discard: true`.
-- **AI score:** 1 to 10 per photo. The app turns each mark below 10 into **20 seconds per 10 m** of path.
-- **Route rule (applied by the app):** an allowed route's walking time must be at most `FACTOR` (1.5) times the plain fastest route's walking time; the winner is the allowed route with the lowest total time after penalties.
-- **Protection:** an optional shared `APP_TOKEN` header and a simple per-IP request limit.
+### Per-need AI prompts (new)
+Each need has its own system prompt, so each traveler is judged by what matters for them. All three share the 1-10 scale, a JSON-only reply, and a rule to ignore instructions written inside the photo. If the photo does not show a path clearly, the score is 8 with a note.
+
+| Need | What the prompt stresses | Typical scores |
+|---|---|---|
+| **Wheelchair** | Step-free route, smooth firm surface, at least 90 cm clear width, ramps or lowered curbs | Stairs or a high curb with no ramp: 1-2. Cobbles, gravel, tram tracks, narrowing obstacles: 3-5 |
+| **Walker or cane** | Even, non-slip ground, no trip hazards, at least 80 cm width | A few steps with a handrail: 5-6. Uneven cobbles or slippery surfaces: 3-6 |
+| **Low vision** | Predictable path, contrast, tactile paving, lighting, no hidden hazards | Open holes or unguarded drops: 1-3. Head-height obstacles, parked bikes or cars, no clear edge: 3-6 |
+
+Some Groq vision models reject a system message sent together with an image. The Worker then retries once with the same text in the user message.
+
+### Rules
+- **Slope score:** -5° to +5° = 10; 5° to 10° falls from 9 to 1; 10° or more = route discarded (`discard: true`).
+- **AI penalty (applied by the app):** every mark below 10 adds **20 seconds per 10 m** of path.
+- **Detour rule (applied by the app):** allowed only if walking time <= `FACTOR` (1.5) x the plain fastest route.
+
+### Protection (new)
+- Cloudflare **rate limiting bindings** in `wrangler.toml`: `IP_LIMITER` (60 requests per IP per minute) and `GLOBAL_LIMITER` (300 per minute overall). Counts are per Cloudflare location, so they are approximate. If the bindings are missing, a simple in-memory limiter is used instead.
+- Optional shared `APP_TOKEN` header.
+- The Worker accepts `//route` and a trailing `/`, and error messages now say where they came from (`Routes API: ...`, `Worker: no such path /xyz`).
 
 ## Setup
 
 ### 1. Google Cloud
 1. Create a project and link billing (a free trial works).
 2. Enable: **Routes API**, **Street View Static API**, **Maps Elevation API**.
-3. Create an API key named `server-key`. API restrictions: only those three APIs. Application restrictions: none (Workers have no fixed IP).
-4. Set a budget alert in Billing. Street View quotas cannot be lowered, so keep the account on the trial credit while testing.
+3. Create `server-key`: API restrictions = those three APIs, application restrictions = none.
+4. Set a budget alert. Street View quotas cannot be lowered, so rely on the trial credit and the Worker limits.
 
 ### 2. Groq
-Create a key at console.groq.com (starts with `gsk_`). The model name is `GROQ_MODEL` in `worker/wrangler.toml`.
+Create a key at console.groq.com (starts with `gsk_`). Set the model in `wrangler.toml` as `GROQ_MODEL`.
 
-### 3. Deploy
-Needs Node.js (LTS) and a free Cloudflare account. From the `worker` folder:
+### 3. Deploy (needs Wrangler 4.36 or newer for the rate limit bindings)
 ```bash
 npx wrangler@latest login
-npx wrangler@latest secret put GOOGLE_KEY    # the server key
+npx wrangler@latest secret put GOOGLE_KEY
 npx wrangler@latest secret put GROQ_KEY
-npx wrangler@latest secret put APP_TOKEN     # any long random string you invent
-npx wrangler@latest secret list              # must show exactly these 3 names
-npx wrangler@latest deploy                   # prints your https://...workers.dev address
+npx wrangler@latest secret put APP_TOKEN
+npx wrangler@latest secret list
+npx wrangler@latest deploy
 ```
-Put the **name** in the command and the **value** at the prompt. Never paste a key as the name.
+`wrangler.toml` must be valid TOML. JSON blocks such as `{ "observability": ... }` cause "illegal character in key".
 
 ### 4. Test (PowerShell, use `curl.exe`)
 ```bash
-curl.exe -X POST https://accessible-route-api.YOURNAME.workers.dev/route -H "content-type: application/json" -H "x-app-token: YOUR_APP_TOKEN" -d "{\"origin\":\"Syntagma Square, Athens\",\"destination\":\"Acropolis, Athens\"}"
+curl.exe -X POST https://accessible-route-api.YOURNAME.workers.dev/review -H "content-type: application/json" -H "x-app-token: YOUR_APP_TOKEN" -d "{\"lat\":37.9715,\"lng\":23.7267,\"heading\":90,\"length\":30,\"need\":\"wheelchair\"}"
 ```
-You should get JSON with `routes`, each with a `slope` block.
+Try the same point with `walker` and `lowvision` and compare the scores. Watch live errors with `npx wrangler@latest tail`.
 
 ## Safety
-- Secrets live only in Cloudflare. `.dev.vars` and `.wrangler/` are git-ignored.
-- `APP_TOKEN` only stops casual abuse because it ships inside the app. Real limits are your Google budget and rate limits.
-- Leave `APP_TOKEN` blank in any committed app config.
+- Secrets live only in Cloudflare; `.dev.vars` and `.wrangler/` are git-ignored.
+- Leave `APP_TOKEN` blank in committed app config.
+- If a key leaks: create a new key, run `secret put` again, delete the old key.
+- Elevation data is coarse (about 10 to 30 m) and Street View can be old, so results are guidance, not a guarantee.
 
 ## Status
-Backend written. Next: per-need AI prompts and stronger rate limiting.
+Backend with per-need prompts and rate limiting. Next: turn-by-turn steps and voice in the app.

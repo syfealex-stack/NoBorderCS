@@ -1,5 +1,6 @@
 # Secrets (never commit)
 .dev.vars
+.dev.vars.*
 .env
 .env.*
 *.pem
@@ -11,6 +12,9 @@
 # Node
 node_modules/
 npm-debug.*
+
+# Logs
+*.log
 
 # OS and editor
 .DS_Store

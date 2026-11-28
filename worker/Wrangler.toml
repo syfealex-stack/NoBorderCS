@@ -6,3 +6,19 @@ compatibility_date = "2026-11-01"
 GROQ_MODEL = "qwen/qwen3.6-27b"   # any Groq vision model, see console.groq.com/docs/vision
 SAFE_DEG = "5"                    # slope up to this many degrees (up or down) = score 10
 UNSAFE_DEG = "10"                 # slope at or above this = unsafe, route is discarded
+
+# Rate limiting (needs Wrangler 4.36 or newer). Limits are counted per Cloudflare location.
+# namespace_id is any whole number, unique within your Cloudflare account.
+[[ratelimits]]
+name = "IP_LIMITER"
+namespace_id = "1001"
+  [ratelimits.simple]
+  limit = 60        # requests per IP per minute
+  period = 60
+
+[[ratelimits]]
+name = "GLOBAL_LIMITER"
+namespace_id = "1002"
+  [ratelimits.simple]
+  limit = 300       # requests from everyone combined per minute
+  period = 60
