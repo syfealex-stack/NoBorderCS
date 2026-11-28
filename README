@@ -1,0 +1,55 @@
+# Accessible Route
+
+## The idea
+Normal map apps pick the fastest walking route and ignore whether you can actually use it. Accessible Route is for wheelchair users, people with a walker or cane, and people with low vision. It takes the routes Google suggests, checks them for steep slopes and for obstacles seen in Street View photos, and picks the route that is fastest **after** accessibility problems are counted as extra time.
+
+## This stage: the backend (`worker/`)
+A Cloudflare Worker that holds every secret key, so nothing sensitive ships inside the mobile app.
+
+| Endpoint | What it does |
+|---|---|
+| `POST /route` | Gets walking routes (with alternatives) from the Google **Routes API**, then asks the Google **Elevation API** for heights along each route and computes the angle of every ~25 m stretch. |
+| `POST /review` | Fetches a Google **Street View** photo at a point and heading, and asks a **Groq** vision model to rate the path ahead from 1 to 10 (10 = completely safe) for the chosen need. |
+
+### Rules built into the backend
+- **Slope score:** -5° to +5° (up or down) = 10. Between 5° and 10° the score falls from 9 to 1. At 10° or more the route is flagged `discard: true`.
+- **AI score:** 1 to 10 per photo. The app turns each mark below 10 into **20 seconds per 10 m** of path.
+- **Route rule (applied by the app):** an allowed route's walking time must be at most `FACTOR` (1.5) times the plain fastest route's walking time; the winner is the allowed route with the lowest total time after penalties.
+- **Protection:** an optional shared `APP_TOKEN` header and a simple per-IP request limit.
+
+## Setup
+
+### 1. Google Cloud
+1. Create a project and link billing (a free trial works).
+2. Enable: **Routes API**, **Street View Static API**, **Maps Elevation API**.
+3. Create an API key named `server-key`. API restrictions: only those three APIs. Application restrictions: none (Workers have no fixed IP).
+4. Set a budget alert in Billing. Street View quotas cannot be lowered, so keep the account on the trial credit while testing.
+
+### 2. Groq
+Create a key at console.groq.com (starts with `gsk_`). The model name is `GROQ_MODEL` in `worker/wrangler.toml`.
+
+### 3. Deploy
+Needs Node.js (LTS) and a free Cloudflare account. From the `worker` folder:
+```bash
+npx wrangler@latest login
+npx wrangler@latest secret put GOOGLE_KEY    # the server key
+npx wrangler@latest secret put GROQ_KEY
+npx wrangler@latest secret put APP_TOKEN     # any long random string you invent
+npx wrangler@latest secret list              # must show exactly these 3 names
+npx wrangler@latest deploy                   # prints your https://...workers.dev address
+```
+Put the **name** in the command and the **value** at the prompt. Never paste a key as the name.
+
+### 4. Test (PowerShell, use `curl.exe`)
+```bash
+curl.exe -X POST https://accessible-route-api.YOURNAME.workers.dev/route -H "content-type: application/json" -H "x-app-token: YOUR_APP_TOKEN" -d "{\"origin\":\"Syntagma Square, Athens\",\"destination\":\"Acropolis, Athens\"}"
+```
+You should get JSON with `routes`, each with a `slope` block.
+
+## Safety
+- Secrets live only in Cloudflare. `.dev.vars` and `.wrangler/` are git-ignored.
+- `APP_TOKEN` only stops casual abuse because it ships inside the app. Real limits are your Google budget and rate limits.
+- Leave `APP_TOKEN` blank in any committed app config.
+
+## Status
+Backend written. Next: per-need AI prompts and stronger rate limiting.

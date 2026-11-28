@@ -1,0 +1,8 @@
+name = "accessible-route-api"
+main = "index.js"
+compatibility_date = "2026-11-01"
+
+[vars]
+GROQ_MODEL = "qwen/qwen3.6-27b"   # any Groq vision model, see console.groq.com/docs/vision
+SAFE_DEG = "5"                    # slope up to this many degrees (up or down) = score 10
+UNSAFE_DEG = "10"                 # slope at or above this = unsafe, route is discarded

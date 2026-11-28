@@ -1,0 +1,18 @@
+# Secrets (never commit)
+.dev.vars
+.env
+.env.*
+*.pem
+*.key
+
+# Cloudflare Wrangler
+.wrangler/
+
+# Node
+node_modules/
+npm-debug.*
+
+# OS and editor
+.DS_Store
+Thumbs.db
+.vscode/
