@@ -22,3 +22,7 @@ namespace_id = "1002"
   [ratelimits.simple]
   limit = 300       # requests from everyone combined per minute
   period = 60
+
+[observability.logs]
+enabled = false
+invocation_logs = true

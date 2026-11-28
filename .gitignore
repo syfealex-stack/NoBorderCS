@@ -9,9 +9,20 @@
 # Cloudflare Wrangler
 .wrangler/
 
-# Node
+# Node / Expo
 node_modules/
+.expo/
+dist/
+web-build/
 npm-debug.*
+
+# Native build output and signing credentials
+android/
+ios/
+*.jks
+*.p8
+*.p12
+*.mobileprovision
 
 # Logs
 *.log

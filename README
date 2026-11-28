@@ -1,70 +1,111 @@
 # Accessible Route
 
 ## The idea
-Normal map apps pick the fastest walking route and ignore whether you can actually use it. Accessible Route is for wheelchair users, people with a walker or cane, and people with low vision. It takes the routes Google suggests, checks them for steep slopes and for obstacles seen in Street View photos, and picks the route that is fastest **after** accessibility problems are counted as extra time.
+Normal map apps pick the fastest walking route and ignore whether you can actually use it. Accessible Route is for wheelchair users, people with a walker or cane, and people with low vision. It takes the routes Google suggests, checks them for steep slopes and for obstacles seen in Street View photos, and picks the route that is fastest **after** accessibility problems are counted as extra time. A route that looks 10 minutes faster but has a staircase or a steep hill should not win.
 
-## Backend (`worker/`)
-A Cloudflare Worker that holds every secret key, so nothing sensitive ships inside the mobile app.
-
-| Endpoint | What it does |
+## Repository layout
+| Folder | What it is |
 |---|---|
-| `POST /route` | Walking routes with alternatives (Google **Routes API**) plus a slope analysis of each route (Google **Elevation API**). |
-| `POST /review` | One Street View photo (Google **Street View Static API**) rated 1 to 10 by a **Groq** vision model for the chosen need. |
+| `accessible-route/` | The mobile app (Expo / React Native, SDK 58) |
+| `worker/` | The backend (Cloudflare Worker) that holds every secret key |
 
-### Per-need AI prompts (new)
-Each need has its own system prompt, so each traveler is judged by what matters for them. All three share the 1-10 scale, a JSON-only reply, and a rule to ignore instructions written inside the photo. If the photo does not show a path clearly, the score is 8 with a note.
+## How the app works today
 
-| Need | What the prompt stresses | Typical scores |
+1. The user enters a start and a destination (typed, dictated, or spoken) and picks a need: **Wheelchair**, **Walker or cane**, or **Low vision**.
+2. The app asks the Worker for walking routes. The Worker uses the Google **Routes API** and returns the default route plus alternatives, with turn-by-turn steps.
+3. For every route the Worker asks the Google **Elevation API** for heights and works out the angle of each ~25 m stretch.
+4. Before spending any AI calls, the app applies two rules:
+   - **Slope rule:** -5° to +5° scores 10 (completely safe). From 5° to 10° the score falls from 9 to 1. At 10° or more the route is **discarded**.
+   - **Detour rule:** a route is allowed only if its walking time is at most `FACTOR` (1.5) times the plain fastest route's walking time.
+5. For each remaining route the app samples points (up to 12 per route, at least 30 m apart). For each point the Worker fetches a Google **Street View** photo and a **Groq** vision model rates the path ahead from **1 to 10** (10 = completely safe) using a prompt written for the chosen need.
+6. **Penalty rule:** every mark below 10 adds **20 seconds per 10 m** of path that photo covers: `penalty = (10 - score) x 20 s x (stretch length / 10 m)`. Slope stretches below 10 get the same penalty (`APPLY_SLOPE_PENALTY`).
+7. **Winner:** total time = walking time + AI penalty + slope penalty. The lowest total among allowed routes gets the **Fastest accessible** badge. Red pins mark AI problem spots, orange pins mark slopes.
+
+The route rule in one line: `walking time of an allowed route <= FACTOR x walking time of the plain fastest route`, and the winner is the allowed route with the lowest total time after penalties. (`fastest <= 1.5 x safest` read literally is always true, so the rule is applied this way round.)
+
+### Per-need AI prompts
+| Need | What the prompt stresses |
+|---|---|
+| **Wheelchair** | Step-free route, smooth firm surface, at least 90 cm clear width, ramps or lowered curbs at crossings |
+| **Walker or cane** | Even, non-slip ground, no trip hazards, at least 80 cm width; a few steps with a handrail are only a moderate problem |
+| **Low vision** | Predictable path, contrast, tactile paving, lighting; head-height obstacles, parked bikes or cars, unguarded drops |
+
+All prompts share the 1-10 scale, a JSON-only reply, and a rule to ignore instructions written inside the photo.
+
+### Directions board and voice
+- **Directions tab:** after a search the best route is selected and every turn is listed with an arrow, the instruction and the distance. Tapping a row zooms the map to that turn and reads it aloud. Controls: Back, Repeat, Next, Read all.
+- **Spoken directions** use `expo-speech` and work in Expo Go. The **Voice on/off** button controls announcements.
+- **Voice input** (the mic button) understands "from Syntagma Square to the Acropolis", "take me to the Acropolis", and while directions are open "next", "back", "repeat", "read all", "stop". It needs a **development build** because `expo-speech-recognition` is a native module that Expo Go does not include. In Expo Go the button explains this; use the keyboard's microphone key to dictate into the text boxes meanwhile. An iPhone development build needs a paid Apple Developer account; an Android one is free.
+- Language is set by `LANG_ROUTES` and `LANG_SPEECH` in `config.js` (default `en-US`; for Greek use `el` and `el-GR`).
+- There is no always-listening wake word and no live GPS following yet.
+
+## Where things run
+| Part | Where | Holds |
 |---|---|---|
-| **Wheelchair** | Step-free route, smooth firm surface, at least 90 cm clear width, ramps or lowered curbs | Stairs or a high curb with no ramp: 1-2. Cobbles, gravel, tram tracks, narrowing obstacles: 3-5 |
-| **Walker or cane** | Even, non-slip ground, no trip hazards, at least 80 cm width | A few steps with a handrail: 5-6. Uneven cobbles or slippery surfaces: 3-6 |
-| **Low vision** | Predictable path, contrast, tactile paving, lighting, no hidden hazards | Open holes or unguarded drops: 1-3. Head-height obstacles, parked bikes or cars, no clear edge: 3-6 |
+| Mobile app | the phone | the Worker address and the app token only |
+| Backend (Cloudflare Worker) | Cloudflare | all secret keys, rate limiting, all calls to Google and Groq |
 
-Some Groq vision models reject a system message sent together with an image. The Worker then retries once with the same text in the user message.
+## The two Google keys
+| Key | Allowed APIs | Used today? | Where it lives |
+|---|---|---|---|
+| **server key** | Routes API, Street View Static API, Maps Elevation API | **Yes** | Cloudflare secret `GOOGLE_KEY` |
+| **map key** | Maps SDK for Android, Maps SDK for iOS | **Not yet** | `app.json`, only for a real build |
 
-### Rules
-- **Slope score:** -5° to +5° = 10; 5° to 10° falls from 9 to 1; 10° or more = route discarded (`discard: true`).
-- **AI penalty (applied by the app):** every mark below 10 adds **20 seconds per 10 m** of path.
-- **Detour rule (applied by the app):** allowed only if walking time <= `FACTOR` (1.5) x the plain fastest route.
-
-### Protection (new)
-- Cloudflare **rate limiting bindings** in `wrangler.toml`: `IP_LIMITER` (60 requests per IP per minute) and `GLOBAL_LIMITER` (300 per minute overall). Counts are per Cloudflare location, so they are approximate. If the bindings are missing, a simple in-memory limiter is used instead.
-- Optional shared `APP_TOKEN` header.
-- The Worker accepts `//route` and a trailing `/`, and error messages now say where they came from (`Routes API: ...`, `Worker: no such path /xyz`).
+In Expo Go the map is drawn by the phone's own map (Apple Maps on iPhone; `App.js` asks for Google Maps only on Android). The map key is needed once you make a real build (EAS Build or a store release). Put it in `app.json` (`ios.config.googleMapsApiKey`, `android.config.googleMaps.apiKey`), then lock it to the two Maps SDKs and to your app: Android package name + SHA-1, iOS bundle ID. Never put the server key in the app.
 
 ## Setup
 
 ### 1. Google Cloud
 1. Create a project and link billing (a free trial works).
-2. Enable: **Routes API**, **Street View Static API**, **Maps Elevation API**.
-3. Create `server-key`: API restrictions = those three APIs, application restrictions = none.
-4. Set a budget alert. Street View quotas cannot be lowered, so rely on the trial credit and the Worker limits.
+2. Enable: Routes API, Street View Static API, Maps Elevation API, Maps SDK for Android, Maps SDK for iOS.
+3. In Keys & Credentials create `server-key` (the three server APIs, no application restriction) and `map-key` (the two Maps SDKs).
+4. Set a budget alert. Street View quotas cannot be lowered, so rely on the trial credit and the Worker's rate limits.
 
 ### 2. Groq
-Create a key at console.groq.com (starts with `gsk_`). Set the model in `wrangler.toml` as `GROQ_MODEL`.
+Create a key at console.groq.com (starts with `gsk_`). The model name is `GROQ_MODEL` in `worker/wrangler.toml`.
 
-### 3. Deploy (needs Wrangler 4.36 or newer for the rate limit bindings)
+### 3. Backend
+Needs Node.js (LTS), a free Cloudflare account, and Wrangler 4.36 or newer. From `worker/`:
 ```bash
 npx wrangler@latest login
-npx wrangler@latest secret put GOOGLE_KEY
+npx wrangler@latest secret put GOOGLE_KEY    # the server key
 npx wrangler@latest secret put GROQ_KEY
-npx wrangler@latest secret put APP_TOKEN
-npx wrangler@latest secret list
-npx wrangler@latest deploy
+npx wrangler@latest secret put APP_TOKEN     # any long random string you invent
+npx wrangler@latest secret list              # must show exactly these 3 names
+npx wrangler@latest deploy                   # prints your https://...workers.dev address
 ```
-`wrangler.toml` must be valid TOML. JSON blocks such as `{ "observability": ... }` cause "illegal character in key".
+Put the **name** in the command and the **value** at the prompt. `wrangler.toml` must be valid TOML (no JSON blocks).
 
-### 4. Test (PowerShell, use `curl.exe`)
+Test (PowerShell, use `curl.exe`):
 ```bash
-curl.exe -X POST https://accessible-route-api.YOURNAME.workers.dev/review -H "content-type: application/json" -H "x-app-token: YOUR_APP_TOKEN" -d "{\"lat\":37.9715,\"lng\":23.7267,\"heading\":90,\"length\":30,\"need\":\"wheelchair\"}"
+curl.exe -X POST https://accessible-route-api.YOURNAME.workers.dev/route -H "content-type: application/json" -H "x-app-token: YOUR_APP_TOKEN" -d "{\"origin\":\"Syntagma Square, Athens\",\"destination\":\"Acropolis, Athens\"}"
 ```
-Try the same point with `walker` and `lowvision` and compare the scores. Watch live errors with `npx wrangler@latest tail`.
+Watch live errors with `npx wrangler@latest tail`.
 
-## Safety
-- Secrets live only in Cloudflare; `.dev.vars` and `.wrangler/` are git-ignored.
-- Leave `APP_TOKEN` blank in committed app config.
-- If a key leaks: create a new key, run `secret put` again, delete the old key.
-- Elevation data is coarse (about 10 to 30 m) and Street View can be old, so results are guidance, not a guarantee.
+### 4. App
+1. Create a free account at expo.dev. Run `npx expo login` on the PC and log in to **Expo Go** on the phone with the same account (new Expo Go versions refuse to open projects otherwise).
+2. In the app folder: `npx expo install react-native-maps expo-speech expo-speech-recognition`.
+3. In `config.js` set `WORKER_URL` (exact deployed address, no trailing slash) and `APP_TOKEN` (same text as the Worker secret).
+4. `npx expo start --clear`, then scan the QR code or use **Enter URL manually**.
+5. Expo Go must match the project's SDK version (SDK 58 here).
+
+## Safety checklist
+- Secrets live only in Cloudflare. `.dev.vars`, `.wrangler/` and `node_modules/` are git-ignored.
+- **Leave `APP_TOKEN` blank in the committed `config.js`**; keep the real value locally (for example `git update-index --skip-worktree`).
+- `APP_TOKEN` only stops casual abuse because it ships inside the app. Real limits: the Worker's rate limits (`IP_LIMITER` 60 per minute per IP, `GLOBAL_LIMITER` 300 per minute overall, approximate per location) and your Google budget.
+- If a key leaks: create a new key, run `wrangler secret put` again, delete the old key. A key that was ever committed counts as leaked even after deletion.
+- Addresses typed or spoken go to your Worker, Google and Groq; say so in a privacy note before publishing.
+- Elevation data is coarse (about 10 to 30 m), Street View can be old and a vision model can misjudge a photo: results are guidance, not a guarantee.
+
+## Tuning
+`config.js`: `FACTOR`, `PENALTY_SEC_PER_MARK_PER_10M`, `APPLY_SLOPE_PENALTY`, `FLAG_BELOW`, `CALLS_PER_MINUTE`, `MAX_SAMPLES_PER_ROUTE`, `MIN_SPACING_M`, `LANG_ROUTES`, `LANG_SPEECH`.
+`worker/wrangler.toml`: `SAFE_DEG` (5), `UNSAFE_DEG` (10), `GROQ_MODEL`, rate limit numbers.
 
 ## Status
-Backend with per-need prompts and rate limiting. Next: turn-by-turn steps and voice in the app.
+Working end to end in Expo Go on iPhone: routes, slope check, per-need AI scoring, penalties, winner, directions board and spoken directions.
+
+## Next
+1. Cache Street View reviews on the Worker (Cloudflare KV) so repeated routes are instant and Groq limits matter less.
+2. Live GPS following with `expo-location`, advancing and announcing turns automatically.
+3. Real builds with the map key (Android APK through EAS first).
+4. A "report a wrong score" button and an in-app warning that results are guidance.

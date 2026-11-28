@@ -127,6 +127,7 @@ async function analyseSlope(polyline, distM, env) {
 // ---------- /route ----------
 async function route(body, env) {
   const { origin, destination } = body;
+  const lang = typeof body.lang === 'string' && /^[a-z]{2,3}(-[A-Za-z]{2,4})?$/.test(body.lang) ? body.lang : 'en-US';
   if (typeof origin !== 'string' || typeof destination !== 'string' || origin.length > 200 || destination.length > 200)
     return json({ error: 'Invalid start or destination.' }, 400);
   // Routes API (the replacement for the old Directions API).
@@ -135,7 +136,8 @@ async function route(body, env) {
     headers: {
       'content-type': 'application/json',
       'X-Goog-Api-Key': env.GOOGLE_KEY,
-      'X-Goog-FieldMask': 'routes.duration,routes.distanceMeters,routes.description,routes.polyline.encodedPolyline',
+      'X-Goog-FieldMask': 'routes.duration,routes.distanceMeters,routes.description,routes.polyline.encodedPolyline,' +
+        'routes.legs.steps.navigationInstruction,routes.legs.steps.distanceMeters,routes.legs.steps.startLocation',
     },
     body: JSON.stringify({
       origin: { address: origin },
@@ -143,6 +145,7 @@ async function route(body, env) {
       travelMode: 'WALK',
       computeAlternativeRoutes: true,
       units: 'METRIC',
+      languageCode: lang,
     }),
   });
   const data = await res.json();
@@ -155,8 +158,16 @@ async function route(body, env) {
     let slope;
     try { slope = await analyseSlope(polyline, distM, env); }
     catch (e) { slope = { discard: false, maxDeg: 0, worst: 10, segments: [], error: e.message }; }
+    const steps = (r.legs?.[0]?.steps || []).map((st) => ({
+      text: st.navigationInstruction?.instructions || '',
+      maneuver: st.navigationInstruction?.maneuver || '',
+      distanceM: st.distanceMeters || 0,
+      lat: st.startLocation?.latLng?.latitude,
+      lng: st.startLocation?.latLng?.longitude,
+    }));
     return {
       summary: r.description || 'Route',
+      steps,
       baseSec: parseInt(r.duration, 10) || 0,   // duration comes back like "812s"
       distanceText: distM >= 1000 ? `${(distM / 1000).toFixed(1)} km` : `${distM} m`,
       polyline,
@@ -191,28 +202,36 @@ async function review(body, env) {
   const profile = NEEDS[need];
   const userText = `The traveler is ${profile.who}. Rate the walking path ahead (about ${len} m).`;
   const image = { type: 'image_url', image_url: { url: dataUrl } };
-  const callGroq = (messages) => fetch('https://api.groq.com/openai/v1/chat/completions', {
+  // The model "thinks" before it answers. With a small max_tokens it can spend everything on thinking and never
+  // write the JSON, so we switch thinking off and force JSON output. If the model rejects one of these settings
+  // (400), we fall back step by step: first without a system message, then without the extra settings.
+  const callGroq = (messages, strict = true) => fetch('https://api.groq.com/openai/v1/chat/completions', {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${env.GROQ_KEY}` },
-    body: JSON.stringify({ model: env.GROQ_MODEL, max_tokens: 800, temperature: 0, messages }),
+    body: JSON.stringify({
+      model: env.GROQ_MODEL,
+      max_tokens: strict ? 800 : 2000,
+      temperature: 0,
+      ...(strict ? { reasoning_effort: 'none', response_format: { type: 'json_object' } } : {}),
+      messages,
+    }),
   });
+  const merged = [{ role: 'user', content: [image, { type: 'text', text: `${profile.system}\n\n${userText}` }] }];
 
   let res = await callGroq([
     { role: 'system', content: profile.system },
     { role: 'user', content: [image, { type: 'text', text: userText }] },
   ]);
-  // Some vision models refuse a system message together with an image: retry with the same text in the user message.
-  if (res.status === 400) {
-    res = await callGroq([
-      { role: 'user', content: [image, { type: 'text', text: `${profile.system}\n\n${userText}` }] },
-    ]);
-  }
+  if (res.status === 400) res = await callGroq(merged);        // no system message
+  if (res.status === 400) res = await callGroq(merged, false); // no reasoning_effort / response_format
   if (res.status === 429) return json({ error: 'AI rate limit.' }, 429, { 'retry-after': res.headers.get('retry-after') || '15' });
   const data = await res.json();
   if (!res.ok) return json({ error: data.error?.message || 'AI request failed.' }, 502);
-  const text = data.choices?.[0]?.message?.content || '';
+  const choice = data.choices?.[0];
+  // Drop any <think>...</think> reasoning text so only the answer is parsed.
+  const text = (choice?.message?.content || '').replace(/<think>[\s\S]*?<\/think>/g, '');
   const objs = text.match(/\{[^{}]*\}/g);
-  if (!objs) return json({ error: 'Unreadable AI answer.' }, 502);
+  if (!objs) return json({ error: choice?.finish_reason === 'length' ? 'AI ran out of tokens before answering.' : 'Unreadable AI answer.' }, 502);
   let parsed;
   try { parsed = JSON.parse(objs[objs.length - 1]); } catch (e) { return json({ error: 'Unreadable AI answer.' }, 502); }
   const score = Math.round(Number(parsed.score));
